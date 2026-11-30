@@ -11,7 +11,7 @@ import time
 import urllib.error
 import urllib.request
 import zlib
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -75,17 +75,24 @@ def _iso(value: datetime | None) -> str | None:
     return value.astimezone(timezone.utc).isoformat(timespec="seconds") if value else None
 
 
-def _request(url: str) -> bytes:
+class CollectionDeadlineExceeded(TimeoutError):
+    pass
+
+
+def _request(url: str, *, deadline: float | None = None) -> bytes:
     """带重试的取数：网络层故障重试，4xx 立即失败（不掩盖真实错误）。
 
     首次尝试用完整超时；重试改用更短超时——一个坏源不该吃掉 45s。
     """
-    import urllib.error
-
     attempts = config.RETRY_ATTEMPTS + 1
     last_error: Exception | None = None
     for attempt in range(attempts):
         timeout = config.TIMEOUT_SECONDS if attempt == 0 else config.RETRY_TIMEOUT_SECONDS
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise CollectionDeadlineExceeded("collection deadline exceeded")
+            timeout = min(timeout, remaining)
         try:
             return _request_once(url, timeout=timeout)
         except urllib.error.HTTPError as exc:
@@ -95,7 +102,10 @@ def _request(url: str) -> bytes:
         except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as exc:
             last_error = exc
         if attempt < attempts - 1:
-            time.sleep(config.RETRY_BACKOFF_SECONDS * (2 ** attempt))
+            delay = config.RETRY_BACKOFF_SECONDS * (2 ** attempt)
+            if deadline is not None and time.monotonic() + delay >= deadline:
+                raise CollectionDeadlineExceeded("collection deadline exceeded") from last_error
+            time.sleep(delay)
     assert last_error is not None
     raise last_error
 
@@ -153,10 +163,12 @@ def normalize(source: Source, raw_items: list[dict], feed_updated: datetime | No
     return out
 
 
-def run_source(source: Source) -> SourceRun:
+def run_source(source: Source, *, deadline: float | None = None) -> SourceRun:
     started = time.perf_counter()
     try:
-        payload = _request(source.url)
+        payload = _request(source.url, deadline=deadline)
+    except CollectionDeadlineExceeded as exc:
+        return SourceRun(source, TIMEOUT, error=str(exc), duration_ms=_ms(started))
     except urllib.error.HTTPError as exc:
         # 4xx/5xx 是源的真实状态
         return SourceRun(source, FAILED, error=f"HTTP {exc.code}", duration_ms=_ms(started))
@@ -186,10 +198,21 @@ def _ms(started: float) -> int:
 def collect(sources: Iterable[Source], *, workers: int = config.WORKERS) -> CollectOutcome:
     selected = list(sources)
     runs: list[SourceRun] = []
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        futures = {pool.submit(run_source, source): source for source in selected}
-        for future in as_completed(futures, timeout=config.GLOBAL_BUDGET_SECONDS):
-            runs.append(future.result())
+    deadline = time.monotonic() + config.GLOBAL_BUDGET_SECONDS
+    pool = ThreadPoolExecutor(max_workers=workers)
+    try:
+        futures = {pool.submit(run_source, source, deadline=deadline): source for source in selected}
+        completed, pending = wait(futures, timeout=max(0, deadline - time.monotonic()))
+        for future in completed:
+            try:
+                runs.append(future.result())
+            except Exception as exc:
+                runs.append(SourceRun(futures[future], FAILED, error=type(exc).__name__))
+        for future in pending:
+            runs.append(SourceRun(futures[future], TIMEOUT, error="collection deadline exceeded"))
+    finally:
+        # Running requests may still be unwinding. Only the caller persists results.
+        pool.shutdown(wait=False, cancel_futures=True)
 
     runs.sort(key=lambda run: run.source.id)
     candidates: list[Item] = []
