@@ -8,6 +8,8 @@ import gzip
 import json
 import tempfile
 import unittest
+from dataclasses import replace
+from threading import Event
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
@@ -181,6 +183,44 @@ class RunSourceIsolationTest(unittest.TestCase):
             run = run_source(SRC)
         self.assertEqual(run.status, "failed")
         self.assertEqual(run.error, "RuntimeError")
+
+
+class CollectionBudgetTest(unittest.TestCase):
+    def test_budget_keeps_completed_items_and_records_pending_source(self):
+        slow = replace(SRC, id="slow")
+        release = Event()
+        payload = b"<rss><channel><item><title>T</title><link>https://x/1</link></item></channel></rss>"
+
+        def fetch(source, *, deadline):
+            if source == slow:
+                release.wait(3)
+                return collector.SourceRun(source, collector.ZERO_RESULT)
+            return original_run_source(source, deadline=deadline)
+
+        original_run_source = collector.run_source
+        try:
+            with mock.patch.object(collector.config, "GLOBAL_BUDGET_SECONDS", 0.25), \
+                 mock.patch.object(collector, "run_source", side_effect=fetch), \
+                 mock.patch.object(collector, "_request_once", return_value=payload):
+                outcome = collector.collect([SRC, slow], workers=2)
+        finally:
+            release.set()
+
+        self.assertEqual(outcome.status, collector.PARTIAL)
+        self.assertEqual([run.status for run in outcome.sources], [collector.OK, collector.TIMEOUT])
+        self.assertEqual([item["url"] for item in outcome.items], ["https://x/1"])
+
+    def test_retry_is_skipped_when_backoff_exceeds_remaining_budget(self):
+        import urllib.error
+
+        with mock.patch.object(collector.time, "monotonic", return_value=10), \
+             mock.patch.object(collector.time, "sleep") as sleep, \
+             mock.patch.object(collector, "_request_once", side_effect=urllib.error.URLError("reset")) as request:
+            run = run_source(SRC, deadline=11)
+
+        self.assertEqual(run.status, collector.TIMEOUT)
+        request.assert_called_once_with(SRC.url, timeout=1)
+        sleep.assert_not_called()
 
 
 if __name__ == "__main__":

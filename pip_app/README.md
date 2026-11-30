@@ -304,7 +304,7 @@ pip_app/
 
 | 设计条目 | 落点 |
 |:--|:--|
-| §5.3 并发 / 全局预算 | `config.WORKERS=8`、`GLOBAL_BUDGET_SECONDS=180` |
+| §5.3 并发 / 全局预算 | `config.WORKERS=6`、`GLOBAL_BUDGET_SECONDS=240`；超时保留已完成结果，未完成的源记为 `timeout` |
 | §5.4 时间可信度 | `normalize()` 调 `pip.time_confidence.resolve`；同戳与全空两种情形都降 `low` |
 | §5.2 三阶段去重 | `collect()` 调 `pip.dedupe.dedupe`，跨源合并、按 URL 保留最新 |
 | §11.2 可观测 | `source_health.jsonl` 逐源记录 status/fetched/error/duration |
